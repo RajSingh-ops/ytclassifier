@@ -345,22 +345,16 @@ jobs:
 
             cd ~/app
 
-            # ── DIAGNOSTIC: Check for systemd services that might auto-restart old JARs ──
+            # ── DIAGNOSTIC: Check for OTHER systemd services that might interfere ──
             echo ""
-            echo "🔍 Checking for systemd services that could interfere..."
-            for svc in ytclassifier spring-boot java-app app webapp; do
+            echo "🔍 Checking for other systemd services that could interfere..."
+            for svc in spring-boot java-app app webapp; do
               if systemctl is-active "$svc" 2>/dev/null | grep -q 'active'; then
                 echo "  ⚠️  Found active service: $svc — STOPPING and DISABLING it"
                 sudo systemctl stop "$svc" 2>/dev/null || true
                 sudo systemctl disable "$svc" 2>/dev/null || true
               fi
             done
-            # Also check for any systemd services running java
-            JAVA_SERVICES=$(systemctl list-units --type=service --state=running 2>/dev/null | grep -i 'java\|spring\|ytclass\|app' || true)
-            if [ -n "$JAVA_SERVICES" ]; then
-              echo "  ⚠️  Found Java-related services:"
-              echo "$JAVA_SERVICES"
-            fi
             echo "  ✅ Systemd check done"
 
             # ── DIAGNOSTIC: Show what's currently running ──
@@ -392,21 +386,51 @@ jobs:
             printf 'REDIS_HOST=localhost\n'                           >> .env
             echo "✅ .env written (including REDIS_HOST)"
 
-            # ── c) NUKE all old JARs — no rollback to ancient versions ──
+            # ── c) Create/update systemd service for auto-restart ──
+            echo ""
+            echo "🔧 Creating systemd service..."
+            sudo tee /etc/systemd/system/ytclassifier.service > /dev/null <<'UNIT'
+            [Unit]
+            Description=YTClassifier Spring Boot App
+            After=network.target docker.service
+            Wants=docker.service
+
+            [Service]
+            User=ubuntu
+            WorkingDirectory=/home/ubuntu/app
+            ExecStart=/usr/bin/java -Xmx384m -Xms128m -XX:+UseSerialGC -jar app-current.jar
+            EnvironmentFile=/home/ubuntu/app/.env
+            Restart=always
+            RestartSec=10
+            StandardOutput=append:/home/ubuntu/app/app.log
+            StandardError=append:/home/ubuntu/app/app.log
+
+            # Safety limits for t2.micro
+            LimitNOFILE=4096
+            MemoryMax=512M
+
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            echo "  ✅ systemd service created"
+
+            # ── d) Remove old JARs — no rollback to ancient versions ──
             echo ""
             echo "🗑️  Removing old JARs to prevent stale rollbacks..."
             rm -f app-previous.jar
             echo "  ✅ Old backup removed"
 
-            # ── d) Stop ALL Java processes — leave nothing behind ──
+            # ── e) Stop app via systemd (graceful SIGTERM) ──
             echo ""
-            echo "🛑 Stopping ALL Java processes..."
+            echo "🛑 Stopping application via systemd..."
+            sudo systemctl stop ytclassifier 2>/dev/null || true
+            # Also kill any orphan Java processes not managed by systemd
             sudo killall -9 java 2>/dev/null || true
             sleep 2
             sudo fuser -k -9 8080/tcp 2>/dev/null || true
             sleep 1
 
-            # ── e) Final port check — MUST be free before starting ──
+            # ── f) Final port check — MUST be free before starting ──
             if ss -tlnp 2>/dev/null | grep -q ':8080'; then
               echo "❌ Port 8080 is STILL occupied! Cannot start."
               ss -tlnp | grep ':8080'
@@ -414,7 +438,7 @@ jobs:
             fi
             echo "  ✅ Port 8080 is free"
 
-            # ── f) Deploy the new JAR ──
+            # ── g) Deploy the new JAR ──
             echo ""
 
             if [ ! -f "$JAR_NAME" ]; then
@@ -432,24 +456,26 @@ jobs:
             # Truncate app.log to prevent disk fill on tiny instance
             tail -500 app.log > app.log.tmp 2>/dev/null && mv app.log.tmp app.log || true
 
-            echo "🚀 Starting app-current.jar with memory limits for t2.micro..."
+            echo "🚀 Starting app-current.jar via systemd with auto-restart..."
             echo "  New JAR hash: $(sha256sum app-current.jar | awk '{print $1}')"
 
-            # -Xmx384m caps heap to 384MB to fit in t2.micro's ~1GB RAM
-            nohup java -Xmx384m -Xms128m -XX:+UseSerialGC -jar app-current.jar >> app.log 2>&1 < /dev/null &
-            echo $! > app.pid
-            echo "  PID: $(cat app.pid)"
+            # Start via systemd — auto-restarts on crash, starts on boot
+            sudo systemctl daemon-reload
+            sudo systemctl enable ytclassifier
+            sudo systemctl start ytclassifier
 
-            # ── g) Health check — wait for HTTP 200 (up to 120s) ──
+            # ── h) Health check — wait for HTTP 200 (up to 120s) ──
             echo ""
             echo "⏳ Waiting for application to respond on :8080 (up to 120s)..."
             STARTED=false
             for i in $(seq 1 120); do
-              if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
+              if ! sudo systemctl is-active --quiet ytclassifier; then
                 echo ""
                 echo "❌ Process died during startup (after ${i}s)!"
                 echo "📋 Last 30 lines of app.log:"
                 tail -30 app.log 2>/dev/null || true
+                echo "📋 systemd journal:"
+                sudo journalctl -u ytclassifier --no-pager -n 20 2>/dev/null || true
                 break
               fi
 
@@ -468,7 +494,7 @@ jobs:
               sleep 1
             done
 
-            # ── h) Handle failure — NO ROLLBACK, just fail loudly ──
+            # ── i) Handle failure — NO ROLLBACK, just fail loudly ──
             if [ "$STARTED" = false ]; then
               echo ""
               echo "=========================================="
@@ -480,6 +506,9 @@ jobs:
               tail -100 app.log 2>/dev/null || echo "(no log file found)"
               echo "─────────────────────────────────"
               echo ""
+              echo "📋 systemd service status:"
+              sudo systemctl status ytclassifier --no-pager 2>/dev/null || true
+              echo ""
               echo "💾 Memory status:"
               free -m
               echo ""
@@ -489,12 +518,12 @@ jobs:
               exit 1
             fi
 
-            # ── i) Post-deploy verification & summary ──
+            # ── j) Post-deploy verification & summary ──
             echo ""
             echo "=========================================="
             echo "  ✅ DEPLOYMENT SUCCESSFUL"
             echo "=========================================="
-            echo "  Process  : $(ps -p $(cat app.pid) -o pid=,args= 2>/dev/null | head -1)"
+            echo "  Service  : $(sudo systemctl is-active ytclassifier) (auto-restart enabled)"
             echo "  Port 8080: $(ss -tlnp 2>/dev/null | grep ':8080' | head -1)"
             HTTP_CODE=$(curl -sf -o /dev/null -w '%{http_code}' --max-time 5 http://localhost:8080 || echo "FAIL")
             echo "  HTTP resp: $HTTP_CODE"
